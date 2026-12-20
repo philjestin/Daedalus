@@ -36,7 +36,8 @@ type BambuClient struct {
 
 	mu         sync.RWMutex
 	mqttClient mqtt.Client
-	connected  bool
+	subscribed bool // Current MQTT session has an acknowledged report subscription.
+	session    uint64
 	lastState  *model.PrinterState
 	stopChan   chan struct{}
 }
@@ -112,7 +113,8 @@ func (c *BambuClient) Connect() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if c.connected && c.mqttClient != nil && c.mqttClient.IsConnected() {
+	// Paho owns the reconnect loop even while the socket is down.
+	if c.mqttClient != nil && c.mqttClient.IsConnected() {
 		return nil
 	}
 
@@ -172,65 +174,84 @@ func (c *BambuClient) Connect() error {
 		return fmt.Errorf("MQTT connection failed: %w", token.Error())
 	}
 
-	c.connected = true
 	slog.Info("connected to Bambu printer", "mode", mode, "host", c.host, "printer_id", c.printerID)
 
 	return nil
 }
 
-// onConnect is called when MQTT connection is established.
-func (c *BambuClient) onConnect(client mqtt.Client) {
-	slog.Info("Bambu MQTT connected",
-		"printer_id", c.printerID,
-		"host", c.host,
-		"serial", c.serialNumber,
-		"has_access_code", c.accessCode != "",
-		"access_code_len", len(c.accessCode),
-	)
+// resetSessionLocked discards partial data without changing snapshots already
+// delivered to the manager. Only printer reports can establish a live status.
+func (c *BambuClient) resetSessionLocked() {
+	c.session++
+	c.subscribed = false
+	c.lastState = &model.PrinterState{
+		PrinterID: c.printerID,
+		Status:    model.PrinterStatusOffline,
+		UpdatedAt: time.Now(),
+	}
+}
 
-	// Subscribe to report topic — matches community SDK pattern:
-	// QoS 0, nil handler (messages go through DefaultPublishHandler)
-	topic := fmt.Sprintf("device/%s/report", c.serialNumber)
-	token := client.Subscribe(topic, 0, nil)
-	if token.Wait() && token.Error() != nil {
-		slog.Error("failed to subscribe to Bambu report topic",
-			"error", token.Error(),
-			"topic", topic,
-			"serial", c.serialNumber,
-		)
+// Paho calls onConnect for both the initial connection and automatic reconnects.
+func (c *BambuClient) onConnect(client mqtt.Client) {
+	c.mu.Lock()
+	if client != c.mqttClient || !client.IsConnectionOpen() {
+		c.mu.Unlock()
 		return
 	}
-	slog.Info("subscribed to Bambu report topic", "topic", topic)
+	// The asynchronous loss callback may still be pending.
+	c.resetSessionLocked()
+	session := c.session
+	topic := fmt.Sprintf("device/%s/report", c.serialNumber)
+	c.mu.Unlock()
 
-	// Request initial status
+	// Messages use the default publish handler. Do not block teardown on SUBACK.
+	token := client.Subscribe(topic, 0, nil)
+	if !token.WaitTimeout(10 * time.Second) {
+		slog.Warn("Bambu report subscription timed out", "printer_id", c.printerID)
+		return
+	}
+	if err := token.Error(); err != nil {
+		slog.Error("failed to subscribe to Bambu reports", "printer_id", c.printerID, "error", err)
+		return
+	}
+	// Paho reports a broker rejection in the per-topic result, not token.Error().
+	if sub, ok := token.(interface{ Result() map[string]byte }); ok {
+		if qos, granted := sub.Result()[topic]; !granted || qos == 0x80 {
+			slog.Warn("Bambu report subscription denied", "printer_id", c.printerID)
+			return
+		}
+	}
+
+	c.mu.Lock()
+	if client != c.mqttClient || session != c.session || !client.IsConnectionOpen() {
+		c.mu.Unlock()
+		return
+	}
+	c.subscribed = true
+	c.mu.Unlock()
+
 	c.requestPushAll()
 }
 
-// onConnectionLost is called when MQTT connection is lost.
+// onConnectionLost is called asynchronously and can arrive after reconnection.
 func (c *BambuClient) onConnectionLost(client mqtt.Client, err error) {
-	slog.Warn("Bambu MQTT connection lost", "printer_id", c.printerID, "error", err)
-
 	c.mu.Lock()
-	c.connected = false
-	c.lastState.Status = model.PrinterStatusOffline
-	c.lastState.UpdatedAt = time.Now()
-	state := *c.lastState
+	if client != c.mqttClient || client.IsConnectionOpen() {
+		c.mu.Unlock()
+		return
+	}
+	c.resetSessionLocked()
+	state, callback := c.lastState, c.statusCallback
 	c.mu.Unlock()
 
-	if c.statusCallback != nil {
-		c.statusCallback(&state)
+	slog.Warn("Bambu MQTT connection lost", "printer_id", c.printerID, "error", err)
+	if callback != nil {
+		callback(state)
 	}
 }
 
-// onReconnecting is called when MQTT client is attempting to reconnect.
 func (c *BambuClient) onReconnecting(client mqtt.Client, opts *mqtt.ClientOptions) {
-	slog.Info("Bambu MQTT reconnecting",
-		"printer_id", c.printerID,
-		"host", c.host,
-		"serial", c.serialNumber,
-		"has_access_code", c.accessCode != "",
-		"access_code_len", len(c.accessCode),
-	)
+	slog.Info("Bambu MQTT reconnecting", "printer_id", c.printerID, "host", c.host)
 }
 
 // handleMessage processes incoming MQTT messages from the printer.
@@ -244,12 +265,17 @@ func (c *BambuClient) handleMessage(client mqtt.Client, msg mqtt.Message) {
 	// Check for print status in the message
 	if payload.Print != nil {
 		c.mu.Lock()
+		if client != c.mqttClient || !client.IsConnectionOpen() {
+			c.mu.Unlock()
+			return
+		}
 		state := c.mergePrintStatus(payload.Print)
 		c.lastState = state
+		callback := c.statusCallback
 		c.mu.Unlock()
 
-		if c.statusCallback != nil {
-			c.statusCallback(state)
+		if callback != nil {
+			callback(state)
 		}
 	}
 }
@@ -262,13 +288,15 @@ func (c *BambuClient) requestPushAll() {
 			Command:  "pushall",
 		},
 	}
-	c.sendCommand(cmd) //nolint:errcheck // fire-and-forget status refresh
+	if err := c.sendCommand(cmd); err != nil {
+		slog.Warn("failed to request Bambu status", "printer_id", c.printerID, "error", err)
+	}
 }
 
 // sendCommand sends a command to the printer via MQTT.
 func (c *BambuClient) sendCommand(cmd BambuCommand) error {
 	c.mu.RLock()
-	if !c.connected || c.mqttClient == nil {
+	if !c.subscribed || c.mqttClient == nil || !c.mqttClient.IsConnectionOpen() {
 		c.mu.RUnlock()
 		return fmt.Errorf("not connected")
 	}
@@ -297,17 +325,18 @@ func (c *BambuClient) sendCommand(cmd BambuCommand) error {
 // Disconnect closes the MQTT connection.
 func (c *BambuClient) Disconnect() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
+	client := c.mqttClient
+	c.mqttClient = nil
+	c.resetSessionLocked()
 	if c.stopChan != nil {
 		close(c.stopChan)
 		c.stopChan = nil
 	}
+	c.mu.Unlock()
 
-	if c.mqttClient != nil && c.mqttClient.IsConnected() {
-		c.mqttClient.Disconnect(1000)
+	if client != nil && client.IsConnected() {
+		client.Disconnect(1000)
 	}
-	c.connected = false
 
 	slog.Info("disconnected from Bambu printer", "printer_id", c.printerID)
 	return nil

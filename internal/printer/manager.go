@@ -75,6 +75,33 @@ func (m *Manager) broadcast(eventType string, data interface{}) {
 	}
 }
 
+func (m *Manager) statusHandler(id uuid.UUID, client Client) func(*model.PrinterState) {
+	return func(state *model.PrinterState) {
+		m.mu.Lock()
+		oldState := m.states[id]
+		// A callback can be queued behind disconnect or a newer report.
+		// Do not let it resurrect a printer or trigger a stale job transition.
+		if m.clients[id] != client || (oldState != nil && state.UpdatedAt.Before(oldState.UpdatedAt)) {
+			m.mu.Unlock()
+			return
+		}
+		m.states[id] = state
+		callbacks := make([]StatusChangeCallback, len(m.statusCallbacks))
+		copy(callbacks, m.statusCallbacks)
+		m.mu.Unlock()
+
+		slog.Info("printer status update", "printer_id", id, "status", state.Status, "progress", state.Progress)
+
+		// Broadcast state change to WebSocket clients
+		m.broadcast(model.EventPrinterStateUpdated, state)
+
+		// Notify registered status change listeners
+		for _, cb := range callbacks {
+			cb(state, oldState)
+		}
+	}
+}
+
 // Connect establishes connection to a printer.
 func (m *Manager) Connect(p *model.Printer) error {
 	m.mu.Lock()
@@ -104,25 +131,7 @@ func (m *Manager) Connect(p *model.Printer) error {
 		return fmt.Errorf("unsupported connection type: %s", p.ConnectionType)
 	}
 
-	// Set up status callback
-	client.SetStatusCallback(func(state *model.PrinterState) {
-		m.mu.Lock()
-		oldState := m.states[p.ID]
-		m.states[p.ID] = state
-		callbacks := make([]StatusChangeCallback, len(m.statusCallbacks))
-		copy(callbacks, m.statusCallbacks)
-		m.mu.Unlock()
-
-		slog.Info("printer status update", "printer_id", p.ID, "status", state.Status, "progress", state.Progress)
-
-		// Broadcast state change to WebSocket clients
-		m.broadcast(model.EventPrinterStateUpdated, state)
-
-		// Notify registered status change listeners
-		for _, cb := range callbacks {
-			cb(state, oldState)
-		}
-	})
+	client.SetStatusCallback(m.statusHandler(p.ID, client))
 
 	// Connect
 	if err := client.Connect(); err != nil {
