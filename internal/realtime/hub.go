@@ -115,7 +115,12 @@ func (h *Hub) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 		send: make(chan Event, 256),
 	}
 
-	h.register <- client
+	select {
+	case h.register <- client:
+	case <-h.stop:
+		_ = conn.CloseNow()
+		return
+	}
 
 	// Start write and read pumps
 	go h.writePump(client)
@@ -162,14 +167,18 @@ func (h *Hub) writePump(client *Client) {
 // readPump reads messages from the WebSocket connection.
 func (h *Hub) readPump(client *Client) {
 	defer func() {
-		h.unregister <- client
+		select {
+		case h.unregister <- client:
+		case <-h.stop:
+		}
 		client.conn.Close(websocket.StatusNormalClosure, "") //nolint:errcheck // best-effort cleanup
 	}()
 
 	for {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-		_, message, err := client.conn.Read(ctx)
-		cancel()
+		// Browsers only receive events. Read handles pongs internally and
+		// does not return a data message for them. The write pump's bounded
+		// ping detects dead peers and closes the connection to unblock Read.
+		_, message, err := client.conn.Read(context.Background())
 
 		if err != nil {
 			if websocket.CloseStatus(err) != websocket.StatusNormalClosure {
@@ -204,4 +213,3 @@ func (h *Hub) Stop() {
 
 	close(h.stop)
 }
-
