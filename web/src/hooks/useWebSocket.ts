@@ -1,17 +1,7 @@
 import { useEffect, useRef, useCallback, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
+import { createWebSocket } from '../api/client'
 import type { PrinterState, DispatchRequest } from '../types'
-
-// Build WebSocket URL - use relative path in production
-function getWsUrl(): string {
-  if (import.meta.env.DEV) {
-    return 'ws://localhost:8080/ws'
-  }
-  // In production, use current host with appropriate protocol
-  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-  return `${protocol}//${window.location.host}/ws`
-}
-const WS_URL = getWsUrl()
 
 // Reconnection config
 const RECONNECT_INITIAL_DELAY = 1000
@@ -61,7 +51,8 @@ export function useWebSocket() {
         queryClient.setQueryData<Record<string, PrinterState>>(
           ['printer-states'],
           (old) => {
-            if (!old) return { [state.printer_id]: state }
+            // A single update is not a snapshot of the whole fleet.
+            if (!old) return old
             return { ...old, [state.printer_id]: state }
           }
         )
@@ -126,35 +117,25 @@ export function useWebSocket() {
   }, [queryClient])
 
   const connect = useCallback(() => {
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
+    if (wsRef.current) {
       return
     }
 
     setStatus('connecting')
-    console.log('[WebSocket] Connecting to', WS_URL)
-
-    const ws = new WebSocket(WS_URL)
+    const ws = createWebSocket(handleMessage)
+    wsRef.current = ws
 
     ws.onopen = () => {
-      console.log('[WebSocket] Connected')
+      if (wsRef.current !== ws) return
       setStatus('connected')
       reconnectDelayRef.current = RECONNECT_INITIAL_DELAY
-    }
-
-    ws.onmessage = (event) => {
-      try {
-        const data = JSON.parse(event.data) as WebSocketEvent
-        handleMessage(data)
-      } catch (e) {
-        console.error('[WebSocket] Failed to parse message:', e)
-      }
-    }
-
-    ws.onerror = (error) => {
-      console.error('[WebSocket] Error:', error)
+      // Catch up on state changes missed while the socket was unavailable.
+      queryClient.invalidateQueries({ queryKey: ['printer-states'] })
     }
 
     ws.onclose = (event) => {
+      // An unmounted or replaced connection must not schedule a retry.
+      if (wsRef.current !== ws) return
       console.log('[WebSocket] Disconnected:', event.code, event.reason)
       setStatus('disconnected')
       wsRef.current = null
@@ -172,9 +153,7 @@ export function useWebSocket() {
         connectRef.current()
       }, delay)
     }
-
-    wsRef.current = ws
-  }, [handleMessage])
+  }, [handleMessage, queryClient])
 
   // Keep connectRef in sync with connect (must be in effect, not during render)
   useEffect(() => {
