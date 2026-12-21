@@ -36,7 +36,8 @@ type BambuClient struct {
 
 	mu         sync.RWMutex
 	mqttClient mqtt.Client
-	connected  bool
+	subscribed bool // Current MQTT session has an acknowledged report subscription.
+	session    uint64
 	lastState  *model.PrinterState
 	stopChan   chan struct{}
 }
@@ -112,7 +113,8 @@ func (c *BambuClient) Connect() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if c.connected && c.mqttClient != nil && c.mqttClient.IsConnected() {
+	// Paho owns the reconnect loop even while the socket is down.
+	if c.mqttClient != nil && c.mqttClient.IsConnected() {
 		return nil
 	}
 
@@ -172,65 +174,84 @@ func (c *BambuClient) Connect() error {
 		return fmt.Errorf("MQTT connection failed: %w", token.Error())
 	}
 
-	c.connected = true
 	slog.Info("connected to Bambu printer", "mode", mode, "host", c.host, "printer_id", c.printerID)
 
 	return nil
 }
 
-// onConnect is called when MQTT connection is established.
-func (c *BambuClient) onConnect(client mqtt.Client) {
-	slog.Info("Bambu MQTT connected",
-		"printer_id", c.printerID,
-		"host", c.host,
-		"serial", c.serialNumber,
-		"has_access_code", c.accessCode != "",
-		"access_code_len", len(c.accessCode),
-	)
+// resetSessionLocked discards partial data without changing snapshots already
+// delivered to the manager. Only printer reports can establish a live status.
+func (c *BambuClient) resetSessionLocked() {
+	c.session++
+	c.subscribed = false
+	c.lastState = &model.PrinterState{
+		PrinterID: c.printerID,
+		Status:    model.PrinterStatusOffline,
+		UpdatedAt: time.Now(),
+	}
+}
 
-	// Subscribe to report topic — matches community SDK pattern:
-	// QoS 0, nil handler (messages go through DefaultPublishHandler)
-	topic := fmt.Sprintf("device/%s/report", c.serialNumber)
-	token := client.Subscribe(topic, 0, nil)
-	if token.Wait() && token.Error() != nil {
-		slog.Error("failed to subscribe to Bambu report topic",
-			"error", token.Error(),
-			"topic", topic,
-			"serial", c.serialNumber,
-		)
+// Paho calls onConnect for both the initial connection and automatic reconnects.
+func (c *BambuClient) onConnect(client mqtt.Client) {
+	c.mu.Lock()
+	if client != c.mqttClient || !client.IsConnectionOpen() {
+		c.mu.Unlock()
 		return
 	}
-	slog.Info("subscribed to Bambu report topic", "topic", topic)
+	// The asynchronous loss callback may still be pending.
+	c.resetSessionLocked()
+	session := c.session
+	topic := fmt.Sprintf("device/%s/report", c.serialNumber)
+	c.mu.Unlock()
 
-	// Request initial status
+	// Messages use the default publish handler. Do not block teardown on SUBACK.
+	token := client.Subscribe(topic, 0, nil)
+	if !token.WaitTimeout(10 * time.Second) {
+		slog.Warn("Bambu report subscription timed out", "printer_id", c.printerID)
+		return
+	}
+	if err := token.Error(); err != nil {
+		slog.Error("failed to subscribe to Bambu reports", "printer_id", c.printerID, "error", err)
+		return
+	}
+	// Paho reports a broker rejection in the per-topic result, not token.Error().
+	if sub, ok := token.(interface{ Result() map[string]byte }); ok {
+		if qos, granted := sub.Result()[topic]; !granted || qos == 0x80 {
+			slog.Warn("Bambu report subscription denied", "printer_id", c.printerID)
+			return
+		}
+	}
+
+	c.mu.Lock()
+	if client != c.mqttClient || session != c.session || !client.IsConnectionOpen() {
+		c.mu.Unlock()
+		return
+	}
+	c.subscribed = true
+	c.mu.Unlock()
+
 	c.requestPushAll()
 }
 
-// onConnectionLost is called when MQTT connection is lost.
+// onConnectionLost is called asynchronously and can arrive after reconnection.
 func (c *BambuClient) onConnectionLost(client mqtt.Client, err error) {
-	slog.Warn("Bambu MQTT connection lost", "printer_id", c.printerID, "error", err)
-
 	c.mu.Lock()
-	c.connected = false
-	c.lastState.Status = model.PrinterStatusOffline
-	c.lastState.UpdatedAt = time.Now()
-	state := *c.lastState
+	if client != c.mqttClient || client.IsConnectionOpen() {
+		c.mu.Unlock()
+		return
+	}
+	c.resetSessionLocked()
+	state, callback := c.lastState, c.statusCallback
 	c.mu.Unlock()
 
-	if c.statusCallback != nil {
-		c.statusCallback(&state)
+	slog.Warn("Bambu MQTT connection lost", "printer_id", c.printerID, "error", err)
+	if callback != nil {
+		callback(state)
 	}
 }
 
-// onReconnecting is called when MQTT client is attempting to reconnect.
 func (c *BambuClient) onReconnecting(client mqtt.Client, opts *mqtt.ClientOptions) {
-	slog.Info("Bambu MQTT reconnecting",
-		"printer_id", c.printerID,
-		"host", c.host,
-		"serial", c.serialNumber,
-		"has_access_code", c.accessCode != "",
-		"access_code_len", len(c.accessCode),
-	)
+	slog.Info("Bambu MQTT reconnecting", "printer_id", c.printerID, "host", c.host)
 }
 
 // handleMessage processes incoming MQTT messages from the printer.
@@ -244,12 +265,17 @@ func (c *BambuClient) handleMessage(client mqtt.Client, msg mqtt.Message) {
 	// Check for print status in the message
 	if payload.Print != nil {
 		c.mu.Lock()
+		if client != c.mqttClient || !client.IsConnectionOpen() {
+			c.mu.Unlock()
+			return
+		}
 		state := c.mergePrintStatus(payload.Print)
 		c.lastState = state
+		callback := c.statusCallback
 		c.mu.Unlock()
 
-		if c.statusCallback != nil {
-			c.statusCallback(state)
+		if callback != nil {
+			callback(state)
 		}
 	}
 }
@@ -262,13 +288,15 @@ func (c *BambuClient) requestPushAll() {
 			Command:  "pushall",
 		},
 	}
-	c.sendCommand(cmd) //nolint:errcheck // fire-and-forget status refresh
+	if err := c.sendCommand(cmd); err != nil {
+		slog.Warn("failed to request Bambu status", "printer_id", c.printerID, "error", err)
+	}
 }
 
 // sendCommand sends a command to the printer via MQTT.
 func (c *BambuClient) sendCommand(cmd BambuCommand) error {
 	c.mu.RLock()
-	if !c.connected || c.mqttClient == nil {
+	if !c.subscribed || c.mqttClient == nil || !c.mqttClient.IsConnectionOpen() {
 		c.mu.RUnlock()
 		return fmt.Errorf("not connected")
 	}
@@ -297,17 +325,18 @@ func (c *BambuClient) sendCommand(cmd BambuCommand) error {
 // Disconnect closes the MQTT connection.
 func (c *BambuClient) Disconnect() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
+	client := c.mqttClient
+	c.mqttClient = nil
+	c.resetSessionLocked()
 	if c.stopChan != nil {
 		close(c.stopChan)
 		c.stopChan = nil
 	}
+	c.mu.Unlock()
 
-	if c.mqttClient != nil && c.mqttClient.IsConnected() {
-		c.mqttClient.Disconnect(1000)
+	if client != nil && client.IsConnected() {
+		client.Disconnect(1000)
 	}
-	c.connected = false
 
 	slog.Info("disconnected from Bambu printer", "printer_id", c.printerID)
 	return nil
@@ -494,11 +523,26 @@ func (c *BambuClient) GetLiveView() (io.ReadCloser, error) {
 	return nil, fmt.Errorf("live view not yet implemented")
 }
 
-// mergePrintStatus merges incoming Bambu print data into the existing state.
-// Bambu sends partial MQTT updates — a message may contain only temperatures,
-// only progress, or only gcode_state. We must preserve fields from prior
-// messages rather than resetting them to zero values.
-// Caller must hold c.mu.
+// Bambu sends fan speeds as numbers or quoted integers. Ignore a
+// missing or malformed fan reading without losing the rest of the report.
+// An explicit zero, even in a partial report, means the fan stopped.
+func mergeBambuFanSpeed(raw json.RawMessage, previous int) int {
+	if len(raw) == 0 {
+		return previous
+	}
+	value := string(raw)
+	if raw[0] == '"' {
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return previous
+		}
+	}
+	speed, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil {
+		return previous
+	}
+	return bambuFanToPercent(speed)
+}
+
 // bambuFanToPercent converts Bambu's 0-15 fan speed scale to 0-100%.
 func bambuFanToPercent(raw int) int {
 	if raw <= 0 {
@@ -510,6 +554,11 @@ func bambuFanToPercent(raw int) int {
 	return (raw * 100) / 15
 }
 
+// mergePrintStatus merges incoming Bambu print data into the existing state.
+// Bambu sends partial MQTT updates — a message may contain only temperatures,
+// only progress, or only gcode_state. We must preserve fields from prior
+// messages rather than resetting them to zero values.
+// Caller must hold c.mu.
 func (c *BambuClient) mergePrintStatus(print *BambuPrintStatus) *model.PrinterState {
 	// Start from a copy of the existing state
 	state := &model.PrinterState{
@@ -614,19 +663,11 @@ func (c *BambuClient) mergePrintStatus(print *BambuPrintStatus) *model.PrinterSt
 		state.TotalLayerNum = print.TotalLayerNum
 	}
 
-	// Fan speeds (Bambu uses 0-15 scale)
-	if print.CoolingFanSpeed > 0 || print.GcodeState != "" {
-		state.CoolingFanSpeed = bambuFanToPercent(print.CoolingFanSpeed)
-	}
-	if print.BigFan1Speed > 0 || print.GcodeState != "" {
-		state.AuxFanSpeed = bambuFanToPercent(print.BigFan1Speed)
-	}
-	if print.BigFan2Speed > 0 || print.GcodeState != "" {
-		state.ChamberFanSpeed = bambuFanToPercent(print.BigFan2Speed)
-	}
-	if print.HeatbreakFanSpeed > 0 || print.GcodeState != "" {
-		state.HeatbreakFanSpeed = bambuFanToPercent(print.HeatbreakFanSpeed)
-	}
+	// Fan speeds
+	state.CoolingFanSpeed = mergeBambuFanSpeed(print.CoolingFanSpeed, state.CoolingFanSpeed)
+	state.AuxFanSpeed = mergeBambuFanSpeed(print.BigFan1Speed, state.AuxFanSpeed)
+	state.ChamberFanSpeed = mergeBambuFanSpeed(print.BigFan2Speed, state.ChamberFanSpeed)
+	state.HeatbreakFanSpeed = mergeBambuFanSpeed(print.HeatbreakFanSpeed, state.HeatbreakFanSpeed)
 
 	// Speed
 	if print.SpeedMag > 0 || print.GcodeState != "" {
@@ -807,11 +848,11 @@ type BambuPrintStatus struct {
 	NozzleDiameter    string  `json:"nozzle_diameter"`
 	NozzleType        string  `json:"nozzle_type"`
 
-	// Fan speeds (0-15 scale typically)
-	CoolingFanSpeed    int `json:"cooling_fan_speed"`
-	BigFan1Speed       int `json:"big_fan1_speed"`
-	BigFan2Speed       int `json:"big_fan2_speed"`
-	HeatbreakFanSpeed  int `json:"heatbreak_fan_speed"`
+	// Decode optional fan values independently of job status.
+	CoolingFanSpeed   json.RawMessage `json:"cooling_fan_speed"`
+	BigFan1Speed      json.RawMessage `json:"big_fan1_speed"`
+	BigFan2Speed      json.RawMessage `json:"big_fan2_speed"`
+	HeatbreakFanSpeed json.RawMessage `json:"heatbreak_fan_speed"`
 
 	// Speeds and flow
 	SpeedMag       int     `json:"spd_mag"`
