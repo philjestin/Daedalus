@@ -1192,8 +1192,11 @@ export const timelineApi = {
 
 // WebSocket connection for real-time updates
 export function createWebSocket(onMessage: (event: { type: string; data: unknown }) => void) {
-  const wsUrl = API_URL.replace('http', 'ws') + '/ws'
-  const ws = new WebSocket(wsUrl)
+  // Wails serves the UI from a virtual host. Use the REST API base there,
+  // and resolve Docker's explicitly empty base against the page origin.
+  const url = new URL(`${API_URL.replace(/\/+$/, '')}/ws`, window.location.href)
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
+  const ws = new WebSocket(url.href)
 
   ws.onmessage = (event) => {
     try {
