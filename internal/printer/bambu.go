@@ -523,11 +523,26 @@ func (c *BambuClient) GetLiveView() (io.ReadCloser, error) {
 	return nil, fmt.Errorf("live view not yet implemented")
 }
 
-// mergePrintStatus merges incoming Bambu print data into the existing state.
-// Bambu sends partial MQTT updates — a message may contain only temperatures,
-// only progress, or only gcode_state. We must preserve fields from prior
-// messages rather than resetting them to zero values.
-// Caller must hold c.mu.
+// Bambu sends fan speeds as numbers or quoted integers. Ignore a
+// missing or malformed fan reading without losing the rest of the report.
+// An explicit zero, even in a partial report, means the fan stopped.
+func mergeBambuFanSpeed(raw json.RawMessage, previous int) int {
+	if len(raw) == 0 {
+		return previous
+	}
+	value := string(raw)
+	if raw[0] == '"' {
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return previous
+		}
+	}
+	speed, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil {
+		return previous
+	}
+	return bambuFanToPercent(speed)
+}
+
 // bambuFanToPercent converts Bambu's 0-15 fan speed scale to 0-100%.
 func bambuFanToPercent(raw int) int {
 	if raw <= 0 {
@@ -539,6 +554,11 @@ func bambuFanToPercent(raw int) int {
 	return (raw * 100) / 15
 }
 
+// mergePrintStatus merges incoming Bambu print data into the existing state.
+// Bambu sends partial MQTT updates — a message may contain only temperatures,
+// only progress, or only gcode_state. We must preserve fields from prior
+// messages rather than resetting them to zero values.
+// Caller must hold c.mu.
 func (c *BambuClient) mergePrintStatus(print *BambuPrintStatus) *model.PrinterState {
 	// Start from a copy of the existing state
 	state := &model.PrinterState{
@@ -643,19 +663,11 @@ func (c *BambuClient) mergePrintStatus(print *BambuPrintStatus) *model.PrinterSt
 		state.TotalLayerNum = print.TotalLayerNum
 	}
 
-	// Fan speeds (Bambu uses 0-15 scale)
-	if print.CoolingFanSpeed > 0 || print.GcodeState != "" {
-		state.CoolingFanSpeed = bambuFanToPercent(print.CoolingFanSpeed)
-	}
-	if print.BigFan1Speed > 0 || print.GcodeState != "" {
-		state.AuxFanSpeed = bambuFanToPercent(print.BigFan1Speed)
-	}
-	if print.BigFan2Speed > 0 || print.GcodeState != "" {
-		state.ChamberFanSpeed = bambuFanToPercent(print.BigFan2Speed)
-	}
-	if print.HeatbreakFanSpeed > 0 || print.GcodeState != "" {
-		state.HeatbreakFanSpeed = bambuFanToPercent(print.HeatbreakFanSpeed)
-	}
+	// Fan speeds
+	state.CoolingFanSpeed = mergeBambuFanSpeed(print.CoolingFanSpeed, state.CoolingFanSpeed)
+	state.AuxFanSpeed = mergeBambuFanSpeed(print.BigFan1Speed, state.AuxFanSpeed)
+	state.ChamberFanSpeed = mergeBambuFanSpeed(print.BigFan2Speed, state.ChamberFanSpeed)
+	state.HeatbreakFanSpeed = mergeBambuFanSpeed(print.HeatbreakFanSpeed, state.HeatbreakFanSpeed)
 
 	// Speed
 	if print.SpeedMag > 0 || print.GcodeState != "" {
@@ -836,11 +848,11 @@ type BambuPrintStatus struct {
 	NozzleDiameter    string  `json:"nozzle_diameter"`
 	NozzleType        string  `json:"nozzle_type"`
 
-	// Fan speeds (0-15 scale typically)
-	CoolingFanSpeed    int `json:"cooling_fan_speed"`
-	BigFan1Speed       int `json:"big_fan1_speed"`
-	BigFan2Speed       int `json:"big_fan2_speed"`
-	HeatbreakFanSpeed  int `json:"heatbreak_fan_speed"`
+	// Decode optional fan values independently of job status.
+	CoolingFanSpeed   json.RawMessage `json:"cooling_fan_speed"`
+	BigFan1Speed      json.RawMessage `json:"big_fan1_speed"`
+	BigFan2Speed      json.RawMessage `json:"big_fan2_speed"`
+	HeatbreakFanSpeed json.RawMessage `json:"heatbreak_fan_speed"`
 
 	// Speeds and flow
 	SpeedMag       int     `json:"spd_mag"`
